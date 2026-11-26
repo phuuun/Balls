@@ -1,0 +1,205 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<title>Ball</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #111; overscroll-behavior: none; }
+  canvas { display: block; touch-action: none; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+const GRAVITY = 1800;      // px/s^2
+const BOUNCE = 0.8;        // restitution
+const FRICTION = 0.8;      // floor friction, fraction of vx kept per second of contact
+const LAUNCH_POWER = 8;    // launch speed (px/s) per px of pull
+const MAX_PULL = 200;      // px
+const MAX_SPEED = 5000;    // clamp for balls arriving from other devices
+const MIN_EXIT = 300;      // portals spit the ball out at least this fast (else a ball resting on a floor portal flickers)
+const RADIUS = 24;
+const GRAB = RADIUS * 2.5; // grab radius, generous for fingers
+const PORTAL_LEN = Infinity; // px, Infinity = whole wall
+const TRAIL = 18;          // trail length in points
+const AIM_DOTS = 30;       // trajectory preview dots
+const AIM_STEP = 0.04;     // seconds between preview dots
+
+const cv = document.getElementById('c'), ctx = cv.getContext('2d');
+let W, H;
+function resize() {
+  const d = devicePixelRatio || 1;
+  W = innerWidth; H = innerHeight;
+  cv.width = W * d; cv.height = H * d;
+  cv.style.width = W + 'px'; cv.style.height = H + 'px';
+  ctx.setTransform(d, 0, 0, d, 0, 0);
+}
+addEventListener('resize', resize);
+resize();
+
+// --- walls: inward normal (nx, ny) and tangent (tx, ty) per side ---
+const SIDES = { left: [1, 0, 0, 1], right: [-1, 0, 0, 1], top: [0, 1, 1, 0], bottom: [0, -1, 1, 0] };
+const edgeLen = side => side === 'left' || side === 'right' ? H : W;
+// point (x, y) -> [distance from wall, position along wall], and back
+const wallCoords = (side, x, y) => side === 'left' ? [x, y] : side === 'right' ? [W - x, y] : side === 'top' ? [y, x] : [H - y, x];
+const wallPoint = (side, s, d) => side === 'left' ? [d, s] : side === 'right' ? [W - d, s] : side === 'top' ? [s, d] : [s, H - d];
+
+// --- portals: a segment on a wall, u = center as fraction of the wall ---
+const COLORS = { blue: '#3aa0ff', orange: '#ff8a1f' };
+const OTHER = { blue: 'orange', orange: 'blue' };
+const portals = { blue: { side: 'left', u: 0.5 }, orange: { side: 'right', u: 0.5 } };
+function span(p) {   // [center px along wall, length px]
+  const E = edgeLen(p.side), L = Math.min(PORTAL_LEN, E);
+  return [Math.max(L / 2, Math.min(E - L / 2, p.u * E)), L];
+}
+
+let ball = null;
+const newBall = (x, y, vx = 0, vy = 0) => ({ x, y, vx, vy, trail: [] });
+
+// --- network: ring of devices. blue -> next device's orange, orange -> previous device's blue ---
+let me = null, peers = [];
+function dest(color) {
+  const i = peers.indexOf(me), n = peers.length;
+  return i < 0 ? me : peers[(i + (color === 'blue' ? 1 : n - 1)) % n];   // alone/offline: me, portals link locally
+}
+function enter(color, u, vin, vt) {   // ball went into my `color` portal
+  const to = dest(color), d = { port: OTHER[color], u, vin, vt };
+  ball = null;
+  if (to === me) return arrive(d);
+  fetch('ball', { method: 'POST', body: JSON.stringify({ to, ball: d }) })
+    .then(r => r.text()).then(t => t === 'ok' || arrive(d), () => arrive(d));   // delivery failed: pop out locally
+}
+function arrive({ port, u, vin, vt }) {   // ball comes out of my `port` portal
+  const p = portals[port], [nx, ny, tx, ty] = SIDES[p.side], [c, L] = span(p);
+  const [x, y] = wallPoint(p.side, c + u * L, RADIUS + 1), s = Math.max(vin, MIN_EXIT);
+  ball = newBall(x, y, nx * s + tx * vt, ny * s + ty * vt);
+}
+const clamp = (v, a, b) => Math.max(a, Math.min(b, +v || 0));
+if (location.protocol.startsWith('http')) {
+  const es = new EventSource('events' + location.search);   // ?n=2 picks this screen's ring position
+  es.addEventListener('hello', e => { me = JSON.parse(e.data); ball = null; held = false; });   // server decides who has the ball
+  es.addEventListener('peers', e => { peers = JSON.parse(e.data); });
+  es.addEventListener('spawn', () => { ball = newBall(W / 2, H / 2); });
+  es.addEventListener('ball', e => {
+    const d = JSON.parse(e.data);
+    if (Object.hasOwn(OTHER, d.port))
+      arrive({ port: d.port, u: clamp(d.u, -0.5, 0.5), vin: clamp(d.vin, 0, MAX_SPEED), vt: clamp(d.vt, -MAX_SPEED, MAX_SPEED) });
+  });
+} else ball = newBall(W / 2, H / 2);   // opened as a file: offline, portals link locally
+
+// --- input: grab the ball (slingshot) or drag a portal along / between walls ---
+let held = false, dragging = null, pid = null, px = 0, py = 0;
+cv.addEventListener('pointerdown', e => {
+  if (pid !== null) return;
+  if (ball && Math.hypot(e.clientX - ball.x, e.clientY - ball.y) < GRAB) {
+    held = true; px = ball.x; py = ball.y; ball.vx = ball.vy = 0;
+  } else {
+    for (const color in portals) {
+      const p = portals[color], [d, s] = wallCoords(p.side, e.clientX, e.clientY), [c, L] = span(p);
+      if (d < 40 && Math.abs(s - c) < L / 2 + 20) dragging = color;
+    }
+    if (!dragging) return;
+  }
+  pid = e.pointerId;
+  cv.setPointerCapture(e.pointerId);
+});
+cv.addEventListener('pointermove', e => {
+  if (e.pointerId !== pid) return;
+  const x = e.clientX, y = e.clientY;
+  if (dragging) {   // snap to the nearest wall
+    const side = Object.keys(SIDES).reduce((a, b) => wallCoords(a, x, y)[0] <= wallCoords(b, x, y)[0] ? a : b);
+    portals[dragging].side = side;
+    portals[dragging].u = wallCoords(side, x, y)[1] / edgeLen(side);
+  } else if (held && ball) {
+    let dx = x - ball.x, dy = y - ball.y;
+    const d = Math.hypot(dx, dy);
+    if (d > MAX_PULL) { dx *= MAX_PULL / d; dy *= MAX_PULL / d; }
+    px = ball.x + dx; py = ball.y + dy;
+  }
+});
+function release(e) {
+  if (e.pointerId !== pid) return;
+  if (held && ball) { ball.vx = (ball.x - px) * LAUNCH_POWER; ball.vy = (ball.y - py) * LAUNCH_POWER; }
+  held = false; dragging = null; pid = null;
+}
+cv.addEventListener('pointerup', release);
+cv.addEventListener('pointercancel', release);
+
+// --- physics ---
+function step(b, dt) {
+  b.vy += GRAVITY * dt;
+  b.x += b.vx * dt; b.y += b.vy * dt;
+  for (const side in SIDES) {
+    const [nx, ny, tx, ty] = SIDES[side], [d, s] = wallCoords(side, b.x, b.y);
+    if (d >= RADIUS) continue;
+    const vn = b.vx * nx + b.vy * ny;   // < 0: moving into the wall
+    if (vn < 0) {
+      for (const color in portals) {
+        const p = portals[color], [c, L] = span(p);
+        if (p.side === side && Math.abs(s - c) <= L / 2) return enter(color, (s - c) / L, -vn, b.vx * tx + b.vy * ty);
+      }
+      b.vx -= (1 + BOUNCE) * vn * nx; b.vy -= (1 + BOUNCE) * vn * ny;
+    }
+    b.x += (RADIUS - d) * nx; b.y += (RADIUS - d) * ny;
+    if (side === 'bottom') {
+      b.vx *= Math.pow(1 - FRICTION, dt);
+      if (Math.abs(b.vy) < 30) b.vy = 0;   // stop micro-bouncing
+    }
+  }
+}
+
+// --- loop ---
+let last = performance.now();
+function frame(t) {
+  const dt = Math.max(0, Math.min((t - last) / 1000, 1 / 30));
+  last = t;
+  if (ball && !held) step(ball, dt);
+  if (ball) { ball.trail.push([ball.x, ball.y]); if (ball.trail.length > TRAIL) ball.trail.shift(); }
+
+  ctx.fillStyle = '#111'; ctx.fillRect(0, 0, W, H);
+  ctx.font = '14px sans-serif'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  if (me !== null) { ctx.fillStyle = '#555'; ctx.fillText(`#${me}`, W / 2, 20); }
+
+  // portals
+  ctx.lineCap = 'round';
+  for (const color in portals) {
+    const p = portals[color], [c, L] = span(p);
+    const [x1, y1] = wallPoint(p.side, c - L / 2, 4), [x2, y2] = wallPoint(p.side, c + L / 2, 4);
+    ctx.strokeStyle = ctx.shadowColor = COLORS[color]; ctx.lineWidth = 8; ctx.shadowBlur = 20;
+    ctx.beginPath(); ctx.moveTo(x1, y1); ctx.lineTo(x2, y2); ctx.stroke();
+    ctx.shadowBlur = 0;
+    const to = dest(color);
+    if (to !== me) { const [lx, ly] = wallPoint(p.side, c, 30); ctx.fillStyle = COLORS[color]; ctx.fillText(`→ #${to}`, lx, ly); }
+  }
+
+  if (ball) {
+    ball.trail.forEach(([tx, ty], i) => {
+      ctx.fillStyle = `rgba(255,200,60,${i / TRAIL * 0.3})`;
+      ctx.beginPath(); ctx.arc(tx, ty, RADIUS * i / TRAIL, 0, 7); ctx.fill();
+    });
+    if (held) {
+      // rubber band from ball to finger
+      ctx.strokeStyle = '#888'; ctx.lineWidth = 3;
+      ctx.beginPath(); ctx.moveTo(ball.x, ball.y); ctx.lineTo(px, py); ctx.stroke();
+      ctx.beginPath(); ctx.arc(px, py, 8, 0, 7); ctx.stroke();
+      // trajectory preview: plain parabola, ponytail: ignores walls/portals, reuse step() on a copy if you want ricochets shown
+      let sx = ball.x, sy = ball.y, svx = (ball.x - px) * LAUNCH_POWER, svy = (ball.y - py) * LAUNCH_POWER;
+      for (let i = 1; i <= AIM_DOTS; i++) {
+        svy += GRAVITY * AIM_STEP; sx += svx * AIM_STEP; sy += svy * AIM_STEP;
+        if (sx < 0 || sx > W || sy > H) break;
+        ctx.fillStyle = `rgba(255,255,255,${0.8 * (1 - i / AIM_DOTS)})`;
+        ctx.beginPath(); ctx.arc(sx, sy, 4 * (1 - i / AIM_DOTS) + 1.5, 0, 7); ctx.fill();
+      }
+    }
+    ctx.fillStyle = '#ffc83c';
+    ctx.beginPath(); ctx.arc(ball.x, ball.y, RADIUS, 0, 7); ctx.fill();
+  }
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
